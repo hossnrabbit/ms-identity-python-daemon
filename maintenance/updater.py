@@ -257,6 +257,14 @@ def describe(plan, edits, records, url):
               "- Passed on " + ", ".join(sorted(records)),
               "- Each runtime tested both the new minimum and the latest version pip resolves, and found no "
               "production advisory that the base does not already have."]
+    existing = {}
+    for label, record in sorted(records.items()):
+        for finding in record["existing"]:
+            existing.setdefault(finding, []).append(label)
+    if existing:
+        lines += ["", "### Advisories this update does not fix", "",
+                  "The new minimum resolves to these, and so does a normal install of the base:", ""]
+        lines += ["- {} ({})".format(finding, ", ".join(labels)) for finding, labels in sorted(existing.items())]
     for name, evidence in plan["evidence"].items():
         chosen = {u["version"] for u in plan["updates"] if u["name"] == name}
         lines += ["- {} {}: [release]({}), commit `{}`".format(name, r["version"], r["url"], r["commit"])

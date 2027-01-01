@@ -135,14 +135,24 @@ def test_advisories_compare_with_base_and_reject_missing_data(monkeypatch):
     monkeypatch.setattr(check, "resolve", lambda python, text, resolution: (("msal", text),))
     monkeypatch.setattr(check, "advisories", lambda packages: frozenset(
         {"old": {("msal", "A")}, "same": {("msal", "A")}, "worse": {("msal", "A"), ("msal", "B")}}[packages[0][1]]))
-    assert check.regressions("python", {"r": "old"}, {"r": "same"}) == []
-    assert check.regressions("python", {"r": "old"}, {"r": "worse"}) == ["r floor: msal B", "r latest: msal B"]
+    assert check.regressions("python", {"r": "old"}, {"r": "same"}) == ([], [])
+    assert check.regressions("python", {"r": "old"}, {"r": "worse"}) == (["r floor: msal B", "r latest: msal B"], [])
     monkeypatch.undo()
     for stdout in ("", '{"dependencies": []}', '{"dependencies": [{"name": "msal", "skip_reason": "x"}]}'):
         check.advisories.cache_clear()
         monkeypatch.setattr(check.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, stdout, "down"))
         with pytest.raises(Blocked, match="Advisory data"):
             check.advisories((("msal", "1.33.0"),))
+
+
+@pytest.mark.parametrize("before,after,added,existing", [
+    ({"floor": "", "latest": "X"}, {"floor": "X", "latest": "X"}, [], ["r floor: pkg X"]),
+    ({"floor": "X", "latest": ""}, {"floor": "", "latest": "X"}, ["r latest: pkg X"], []),
+    ({"floor": "", "latest": "X"}, {"floor": "Y", "latest": "X"}, ["r floor: pkg Y"], [])])
+def test_only_what_a_normal_base_install_already_has_is_excused(monkeypatch, before, after, added, existing):
+    monkeypatch.setattr(check, "resolve", lambda python, text, resolution: text[resolution])
+    monkeypatch.setattr(check, "advisories", lambda packages: frozenset(("pkg", item) for item in packages))
+    assert check.regressions("python", {"r": before}, {"r": after}) == (added, existing)
 
 
 @pytest.fixture
@@ -155,7 +165,7 @@ def planner(repo, tmp_path, monkeypatch):
     monkeypatch.setattr(agents, "PYTHONS", ["3.12"])
     monkeypatch.setattr(agents, "releases", lambda *a: {
         "eligible": [{"version": v} for v in state["versions"]], "withheld": []})
-    monkeypatch.setattr(agents, "regressions", lambda *a: state["regressions"].pop(0))
+    monkeypatch.setattr(agents, "regressions", lambda *a: (state["regressions"].pop(0), []))
 
     def cli(command, cwd, **kwargs):
         with open(cwd + "/releases.json") as file:

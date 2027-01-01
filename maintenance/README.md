@@ -9,7 +9,7 @@ request. It never merges. It skips when everything is current or an open PR alre
 | Plan | Finds stable PyPI releases with a matching GitHub release that support every Python in [`config.json`](config.json). A Copilot planner proposes the change; code checks it against those releases and against production advisories. A new advisory allows one earlier upgrade. | Job token, Copilot |
 | Probe | Tests the dependency-only change on the oldest and newest Python and records real failures and SDK source. | None |
 | Repair, retry | Only if the probe failed: a planner diagnoses, and a separate implementer returns exact edits to production files in the affected samples. One retry. | Job token, Copilot |
-| Validate | [`sample-ci.yml`](../.github/workflows/sample-ci.yml) rebuilds the candidate on every supported Python, runs install, compile and offline tests at the new minimum and at the latest version, and compares advisories with the base. | None |
+| Validate | [`sample-ci.yml`](../.github/workflows/sample-ci.yml) rebuilds the candidate on every supported Python, runs install, compile and offline tests at the new minimum and at the latest version, and blocks advisories that the base does not already install. | None |
 | Publish | Rebuilds the candidate, checks it is the exact tree that passed everywhere, rechecks releases and open PRs, then opens the PR. | GitHub App |
 
 Agents can only read files and return JSON. They cannot run commands, edit tests or tooling, or see publisher
