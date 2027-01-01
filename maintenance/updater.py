@@ -257,6 +257,14 @@ def describe(plan, edits, records, url):
               "- Passed on " + ", ".join(sorted(records)),
               "- Each runtime tested both the new minimum and the latest version pip resolves, and found no "
               "production advisory that the base does not already have."]
+    for name, evidence in plan["evidence"].items():
+        chosen = {u["version"] for u in plan["updates"] if u["name"] == name}
+        lines += ["- {} {}: [release]({}), commit `{}`".format(name, r["version"], r["url"], r["commit"])
+                  for r in evidence["eligible"] if r["version"] in chosen]
+    for name, evidence in plan["evidence"].items():
+        if evidence["withheld"]:
+            lines += ["", "### Newer {} releases not used as the minimum".format(name), ""]
+            lines += ["- {version}: {reason}".format(**item) for item in evidence["withheld"]]
     existing = {}
     for label, record in sorted(records.items()):
         for finding in record["existing"]:
@@ -265,13 +273,6 @@ def describe(plan, edits, records, url):
         lines += ["", "### Advisories this update does not fix", "",
                   "The new minimum resolves to these, and so does a normal install of the base:", ""]
         lines += ["- {} ({})".format(finding, ", ".join(labels)) for finding, labels in sorted(existing.items())]
-    for name, evidence in plan["evidence"].items():
-        chosen = {u["version"] for u in plan["updates"] if u["name"] == name}
-        lines += ["- {} {}: [release]({}), commit `{}`".format(name, r["version"], r["url"], r["commit"])
-                  for r in evidence["eligible"] if r["version"] in chosen]
-        if evidence["withheld"]:
-            lines += ["", "### Newer {} releases not used as the minimum".format(name), ""]
-            lines += ["- {version}: {reason}".format(**item) for item in evidence["withheld"]]
     if plan["rejected"]:
         lines += ["", "An earlier stable release was chosen because the newest one added advisories: "
                   + ", ".join(plan["rejected"])]
