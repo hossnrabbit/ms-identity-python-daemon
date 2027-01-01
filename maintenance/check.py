@@ -62,14 +62,21 @@ def advisories(packages):
 
 
 def regressions(python, before, after):
-    """Advisories present after the change but not before, for both resolutions."""
-    added = []
+    """Return (added, existing) advisories for both resolutions.
+
+    A normal install is compared strictly with the base's normal install. Raising the minimum also moves the
+    transitive packages in the floor install, so a finding there that the base's normal install on this
+    interpreter already has is reported as existing rather than added.
+    """
+    added, existing = [], []
     for path, text in after.items():
+        old = {resolution: advisories(resolve(python, before[path], resolution)) if path in before else frozenset()
+               for resolution in ("floor", "latest")}
         for resolution in ("floor", "latest"):
-            old = advisories(resolve(python, before[path], resolution)) if path in before else frozenset()
-            added += ["{} {}: {} {}".format(path, resolution, *finding) for finding in
-                      sorted(advisories(resolve(python, text, resolution)) - old)]
-    return added
+            for finding in sorted(advisories(resolve(python, text, resolution)) - old[resolution]):
+                known = resolution == "floor" and finding in old["latest"]
+                (existing if known else added).append("{} {}: {} {}".format(path, resolution, *finding))
+    return added, existing
 
 
 def base_manifests(base, paths):
@@ -124,12 +131,12 @@ def validate(python, base, label, destination):
     results = check_samples(python)
     after = {path: read(path) for path in inventory()}
     before = base_manifests(base, after)
-    added = regressions(python, before, after) if before != after else []
+    added, existing = regressions(python, before, after) if before != after else ([], [])
     if git("diff", "--name-only").strip():
         raise Blocked("Checks modified the candidate")
     passed = bool(results) and all(item["ok"] for item in results) and not added
     save(destination, {"label": label, "base": base, "tree": tree, "ok": passed,
-                       "results": results, "regressions": added})
+                       "results": results, "regressions": added, "existing": existing})
     summarize("**{}** {}: {}/{} sample checks passed; {} added advisories".format(
         label, "PASS" if passed else "FAIL", sum(item["ok"] for item in results), len(results), len(added)))
     if not passed:

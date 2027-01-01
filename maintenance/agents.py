@@ -133,7 +133,7 @@ def plan(destination):
                 after[update["manifest"]] = after[update["manifest"]].replace(
                     line, raised(line, update["version"]), 1)
             added = sorted({item for python in PYTHONS
-                            for item in regressions("python" + python, before, after)})
+                            for item in regressions("python" + python, before, after)[0]})
             if not added:
                 return finish("update", " ".join(answer["reason"].split()), updates=expected,
                               evidence=evidence, rejected=rejected)
