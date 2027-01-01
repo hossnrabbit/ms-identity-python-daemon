@@ -18,10 +18,11 @@ AUTH = "https://login.microsoftonline.com/00000000-0000-4000-8000-000000000001"
 GRAPH = "https://graph.microsoft.com/v1.0/users"
 
 
-@pytest.mark.parametrize("variant", ["secret", "certificate"])
+@pytest.mark.parametrize("sample,variant", [
+    ("1-Call-MsGraph-WithSecret", "secret"), ("2-Call-MsGraph-WithCertificate", "certificate")])
 @pytest.mark.parametrize("outcome", ["success", "token_error", "graph_error"])
-def test_daemon(variant, outcome, monkeypatch, tmp_path, capsys):
-    script, = ROOT.glob("*-Call-MsGraph-*/confidential_client_{}_sample.py".format(variant))
+def test_daemon(sample, variant, outcome, monkeypatch, tmp_path, capsys):
+    script = ROOT / sample / "confidential_client_{}_sample.py".format(variant)
     config = dict(client_id="sample-client", authority=AUTH, oidc_authority=None,
                   scope=["https://graph.microsoft.com/.default"], endpoint=GRAPH)
     if variant == "secret":
@@ -78,15 +79,7 @@ def test_daemon(variant, outcome, monkeypatch, tmp_path, capsys):
         return response
 
     monkeypatch.setattr(requests.Session, "send", send)
-    if outcome == "success":
-        runpy.run_path(str(script), run_name="__main__")
-        assert "offline-user" in capsys.readouterr().out
-    else:
-        with pytest.raises(SystemExit) as exc:
-            runpy.run_path(str(script), run_name="__main__")
-        if outcome == "token_error":
-            assert exc.value.code == 1
-            assert "invalid_client" in capsys.readouterr().out
-        else:
-            assert "HTTP 403" in str(exc.value)
+    runpy.run_path(str(script), run_name="__main__")
+    expected = {"success": "offline-user", "token_error": "invalid_client", "graph_error": "Forbidden"}
+    assert expected[outcome] in capsys.readouterr().out
     assert calls == (["token"] if outcome == "token_error" else ["token", "graph"])

@@ -1,6 +1,8 @@
-"""Maintain only the MSAL lower bound in the two independent sample manifests."""
-import argparse
-import hashlib
+"""Discover, verify, apply and publish-check MSAL-family updates.
+
+Nothing in this module executes sample or package code.
+"""
+import ast
 import json
 import os
 import re
@@ -9,156 +11,316 @@ import sys
 from pathlib import Path
 from urllib.request import urlopen
 
+from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import SpecifierSet
-from packaging.version import Version
+from packaging.utils import canonicalize_name
+from packaging.version import InvalidVersion, Version
 
 
-MANIFESTS = tuple(name + "/requirements.txt" for name in (
-    "1-Call-MsGraph-WithSecret", "2-Call-MsGraph-WithCertificate"))
-FLOOR = re.compile(rb"^msal>=([0-9]+(?:\.[0-9]+){1,2}),<2(?=\r?$)", re.M)
-SOURCE = "AzureAD/microsoft-authentication-library-for-python"
-PYTHONS = tuple("3." + str(minor) for minor in range(7, 15))
+CONFIG = json.loads(Path(__file__).with_name("config.json").read_text())
+PYTHONS = sorted({row["python"] for row in CONFIG["matrix"]}, key=Version)
+# Only these two shapes can be raised without guessing the author's intent.
+DECLARATION = re.compile(
+    r"(?P<head>\s*[\w.-]+(?:\[[^\]]*\])?\s*(?:>=|==)\s*)(?P<floor>\d+(?:\.\d+)*)"
+    r"(?:(?P<comma>\s*,\s*<\s*)(?P<cap>\d+(?:\.\d+)*))?(?P<tail>\s*(?:;.*|#.*)?)")
+OTHER_MANIFESTS = re.compile(
+    r"pyproject\.toml|setup\.(py|cfg)|Pipfile(\.lock)?|(poetry|uv|pdm)\.lock|pylock.*\.toml"
+    r"|environment\.ya?ml|constraints.*\.txt|requirements.*\.in|package(-lock)?\.json|yarn\.lock"
+    r"|pnpm-lock\.yaml|.*\.(cs|fs|vb)proj|.*\.(props|targets)|packages\.(config|lock\.json)|pom\.xml"
+    r"|.*\.gradle(\.kts)?|go\.mod", re.I)
 
 
-def discover(root):
-    found = sorted(p.relative_to(root).as_posix() for p in root.glob("*/requirements.txt"))
-    if found != list(MANIFESTS):
-        raise ValueError("Unexpected manifest inventory; review scope")
-    values = {}
-    for path in found:
-        body = (root / path).read_bytes()
-        lines = re.findall(rb"(?im)^\s*msal\b[^\n]*", body)
-        matches = FLOOR.findall(body)
-        if len(lines) != 1 or len(matches) != 1:
-            raise ValueError("Unsupported MSAL declaration in " + path)
-        values[path] = matches[0].decode()
-    return values
+class Blocked(Exception):
+    """The update cannot proceed without a person."""
 
 
-def decide(current, latest, requires_python, overlaps):
-    target = Version(latest)
-    if not re.fullmatch(r"1\.\d+\.\d+", latest) or not requires_python:
-        raise ValueError("Unreviewed version policy or missing runtime metadata")
-    result = {}
-    for path, floor in current.items():
-        if target < Version(floor):
-            raise ValueError("Feed version below manifest floor")
-        if target == Version(floor):
-            result[path] = "current"
-        elif path in overlaps:
-            result[path] = "overlap"
-        elif not all(v in SpecifierSet(requires_python) for v in PYTHONS):
-            raise ValueError("Runtime migration review required: " + requires_python)
-        else:
-            result[path] = "update"
-    return result
+def git(*args):
+    return subprocess.run(["git"] + list(args), check=True, stdout=subprocess.PIPE,
+                          encoding="utf-8").stdout
 
 
 def gh(endpoint, pages=False):
-    args = ["gh", "api", endpoint]
-    if pages:
-        args += ["--paginate", "--slurp"]
-    return json.loads(subprocess.check_output(args))
+    command = ["gh", "api", endpoint] + (["--paginate", "--slurp"] if pages else [])
+    data = json.loads(subprocess.run(command, check=True, stdout=subprocess.PIPE,
+                                     encoding="utf-8").stdout)
+    return [item for page in data for item in page] if pages else data
 
 
-def evidence(historical=False):
-    with urlopen("https://pypi.org/pypi/msal/json", timeout=30) as response:
-        package = json.load(response)
-    stable = [Version(v) for v, files in package["releases"].items()
-              if not Version(v).is_prerelease and not Version(v).is_devrelease
-              and any(not f["yanked"] for f in files)]
-    # Fork-only historical feed horizon, never an arbitrary version or URL.
-    version = str(max(v for v in stable if not historical or v <= Version("1.29.0")))
-    with urlopen("https://pypi.org/pypi/msal/{}/json".format(version), timeout=30) as response:
-        release = json.load(response)
-    info = release["info"]
-    if info["name"].lower() != "msal" or info["version"] != version:
-        raise ValueError("PyPI release mismatch")
-    tag = version if historical else "v" + version
-    upstream = gh("repos/{}/releases/tags/{}".format(SOURCE, tag))
-    commit = gh("repos/{}/commits/{}".format(SOURCE, tag))["sha"]
-    if (upstream["draft"] or upstream["prerelease"] or upstream["tag_name"] != tag
-            or not re.fullmatch("[0-9a-f]{40}", commit)):
-        raise ValueError("Unverified stable source release")
-    return dict(version=version, python=info["requires_python"], source=commit,
-                release=upstream["html_url"], feed="https://pypi.org/project/msal/{}/".format(version))
+def read(path):
+    with open(path, encoding="utf-8", newline="") as file:
+        return file.read()
 
 
-def plan(repo, base):
-    if repo not in ("Azure-Samples/ms-identity-python-daemon", "hossnrabbit/ms-identity-python-daemon"):
-        raise ValueError("Repository not allowlisted")
-    metadata = gh("repos/" + repo)
-    if metadata["fork"] != repo.startswith("hossnrabbit/"):
-        raise ValueError("Repository trust boundary mismatch")
-    branch = metadata["default_branch"]
-    if gh("repos/{}/commits/{}".format(repo, branch))["sha"] != base:
-        raise ValueError("Default branch moved; dispatch again")
-    overlaps = set()
-    for page in gh("repos/{}/pulls?state=open&per_page=100".format(repo), pages=True):
-        for pr in page:
-            files = [f for batch in gh("repos/{}/pulls/{}/files?per_page=100".format(
-                repo, pr["number"]), pages=True) for f in batch]
-            if len(files) >= 3000:
-                raise ValueError("Incomplete PR file evidence")
-            for f in files:
-                overlaps.update((f["filename"], f.get("previous_filename")))
-    ev = evidence(repo == "hossnrabbit/ms-identity-python-daemon"
-                  and os.environ.get("FORK_HISTORICAL") == "enabled")
-    print(json.dumps(ev), flush=True)
-    current = discover(Path.cwd())
-    return dict(base=base, evidence=ev, current=current,
-                decisions=decide(current, ev["version"], ev["python"], overlaps))
+def write(path, text):
+    with open(path, "w", encoding="utf-8", newline="") as file:
+        file.write(text)
 
 
-def implement(root, candidate):
-    current = discover(root)
-    if current != candidate["current"] or set(candidate["decisions"]) != set(current):
-        raise ValueError("Stale or incomplete candidate")
-    version = candidate["evidence"]["version"]
-    if not re.fullmatch(r"1\.\d+\.\d+", version):
-        raise ValueError("Invalid replacement")
-    for path, decision in candidate["decisions"].items():
-        if decision in ("current", "overlap"):
+def load(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def save(path, value):
+    write(path, json.dumps(value, indent=2) + "\n")
+
+
+def parse(text, path="requirements"):
+    """Return {package: {floor, line}} for the MSAL family in one requirements file."""
+    found = {}
+    for line in text.splitlines():
+        requirement = re.split(r"(?:^|\s)#", line)[0].strip()
+        if "msal" not in requirement.lower():
             continue
-        if decision != "update" or Version(version) <= Version(current[path]):
-            raise ValueError("Invalid candidate decision")
-        file = root / path
-        file.write_bytes(FLOOR.sub(("msal>=" + version + ",<2").encode(), file.read_bytes()))
+        try:
+            name = canonicalize_name(Requirement(requirement).name)
+        except InvalidRequirement:
+            name = None
+        match = DECLARATION.fullmatch(line)
+        if name not in CONFIG["packages"] or name in found or not match:
+            raise Blocked("Unsupported MSAL declaration in {}: {}".format(path, requirement))
+        found[name] = {"floor": match["floor"], "line": line}
+    return found
 
 
-def validate(candidate):
-    expected = {p for p, d in candidate["decisions"].items() if d == "update"}
-    changed = set(subprocess.check_output(["git", "diff", "--name-only", "HEAD"], text=True).splitlines())
-    if changed != expected:
-        raise ValueError("Candidate changed paths outside the plan")
-    for path in expected:
-        before = subprocess.check_output(["git", "show", "HEAD:" + path])
-        old = "msal>=" + candidate["current"][path] + ",<2"
-        new = "msal>=" + candidate["evidence"]["version"] + ",<2"
-        if Path(path).read_bytes() != before.replace(old.encode(), new.encode(), 1):
-            raise ValueError("Unexpected manifest diff: " + path)
+def inventory():
+    """Find every tracked manifest that uses the family; refuse formats we cannot update."""
+    found = {}
+    for path in filter(None, git("ls-files", "-z").split("\0")):
+        name = path.rsplit("/", 1)[-1]
+        if re.fullmatch(r"requirements[\w.-]*\.txt", name):
+            packages = parse(read(path), path)
+            if packages:
+                found[path] = packages
+        elif OTHER_MANIFESTS.fullmatch(name) and re.search(
+                r"\bmsal\b|Microsoft\.Identity\.", read(path), re.I):
+            raise Blocked("MSAL or IdWeb found in an unsupported manifest: " + path)
+    return found
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["plan", "candidate", "publish-check"])
-    args = parser.parse_args()
-    candidate = plan(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"])
-    print(json.dumps(candidate, indent=2))
-    fingerprint = hashlib.sha256(json.dumps(candidate, sort_keys=True).encode()).hexdigest()
-    if args.action != "plan":
-        if fingerprint != os.environ["EXPECTED_PLAN"]:
-            raise ValueError("Plan, source or open PRs changed")
-        implement(Path.cwd(), candidate)
-        validate(candidate)
-    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        print("fingerprint=" + fingerprint, file=output)
-        print("version=" + candidate["evidence"]["version"], file=output)
-        print("update=" + str("update" in candidate["decisions"].values()).lower(), file=output)
+def raised(line, version):
+    """Move only the floor, widening the cap when the target is a later major version."""
+    match = DECLARATION.fullmatch(line)
+    cap = match["cap"]
+    if cap and Version(version) >= Version(cap):
+        cap = str(Version(version).major + 1)
+    return match["head"] + version + ((match["comma"] + cap) if cap else "") + match["tail"]
+
+
+def releases(name, floor):
+    """Return at most two verified stable upgrades, newest first, and why newer ones are withheld."""
+    source = CONFIG["packages"][name]
+    published = {}
+    for release in gh("repos/{}/releases?per_page=100".format(source), pages=True):
+        try:
+            version = Version(release["tag_name"])
+        except InvalidVersion:
+            continue
+        if not release["draft"] and not release["prerelease"] and not version.is_prerelease:
+            published[version] = release
+    with urlopen("https://pypi.org/pypi/{}/json".format(name), timeout=30) as response:
+        feed = json.load(response)["releases"]
+    eligible, withheld = [], []
+    for text in sorted(feed, key=Version, reverse=True):
+        version = Version(text)
+        files = [item for item in feed[text] if not item["yanked"]]
+        if version <= Version(floor) or len(eligible) == 2:
+            break
+        if version.is_prerelease or not files:
+            continue
+        runtimes = {item["requires_python"] or "" for item in files}
+        dropped = [python for python in PYTHONS
+                   if not all(python in SpecifierSet(spec) for spec in runtimes)]
+        if dropped or "" in runtimes:
+            reason = ("drops supported Python " + ", ".join(dropped)) if dropped else "no runtime metadata"
+            withheld.append({"version": text, "reason": reason})
+        elif version not in published:
+            withheld.append({"version": text, "reason": "no matching stable GitHub release"})
+        else:
+            tag = published[version]["tag_name"]
+            notes = {item["tag_name"]: (item["body"] or "")[:6000]
+                     for key, item in sorted(published.items()) if Version(floor) < key <= version}
+            eligible.append({"version": text, "requires_python": sorted(runtimes),
+                             "commit": gh("repos/{}/commits/{}".format(source, tag))["sha"],
+                             "url": published[version]["html_url"], "notes": notes})
+    return {"eligible": eligible, "withheld": withheld}
+
+
+def expected_updates(found, evidence, fallback=False):
+    updates = []
+    for path, packages in found.items():
+        for name, entry in packages.items():
+            options = evidence[name]["eligible"][int(fallback):]
+            if options and Version(options[0]["version"]) > Version(entry["floor"]):
+                version = options[0]["version"]
+                updates.append({"manifest": path, "name": name, "from": entry["floor"],
+                                "version": version,
+                                "requirement": raised(entry["line"], version).strip()})
+    return updates
+
+
+def overlap(repository, paths):
+    """Return the first open PR touching any of these paths."""
+    for pull in gh("repos/{}/pulls?state=open&per_page=100".format(repository), pages=True):
+        files = gh("repos/{}/pulls/{}/files?per_page=100".format(repository, pull["number"]), pages=True)
+        if len(files) >= 3000:
+            raise Blocked("PR #{} is too large to check for overlap".format(pull["number"]))
+        touched = {name for item in files for name in (item["filename"], item.get("previous_filename"))}
+        if touched & set(paths):
+            return pull["number"]
+    return None
+
+
+def sources(plan):
+    """Production Python files an agent may edit: only those beneath an updated manifest's sample."""
+    folders = tuple({update["manifest"].rpartition("/")[0] + "/" for update in plan["updates"]})
+    return {path: read(path) for path in git("ls-files", "-z", "*.py").split("\0")
+            if path.startswith(folders)}
+
+
+def project(edits, files):
+    """Apply exact, unique, non-overlapping replacements; return only files that change."""
+    spans = {}
+    for edit in edits:
+        path, before, after = edit["path"], edit["before"], edit["after"]
+        if path not in files:
+            raise Blocked("Edit outside the affected samples: {}".format(path))
+        if not before or files[path].count(before) != 1:
+            raise Blocked("'before' must occur exactly once in {}".format(path))
+        start = files[path].index(before)
+        spans.setdefault(path, []).append((start, start + len(before), after))
+    changed = {}
+    for path, items in spans.items():
+        text, limit = files[path], len(files[path])
+        for start, end, after in sorted(items, reverse=True):
+            if end > limit:
+                raise Blocked("Overlapping edits in {}".format(path))
+            text, limit = text[:start] + after + text[end:], start
+        try:
+            ast.parse(text)
+        except SyntaxError as error:
+            raise Blocked("Invalid Python in {}: {}".format(path, error))
+        if text == files[path]:
+            raise Blocked("Edit changes nothing in {}".format(path))
+        changed[path] = text
+    return changed
+
+
+def apply(plan, edits):
+    """Rebuild the candidate on its exact base, stage it, and return its tree ID."""
+    if git("rev-parse", "HEAD").strip() != plan["base"] or git("status", "--porcelain").strip():
+        raise Blocked("Candidate must be applied to a clean checkout of its base")
+    found, changed = inventory(), {}
+    for update in plan["updates"]:
+        path = update["manifest"]
+        entry = found[path][update["name"]]
+        line = raised(entry["line"], update["version"])
+        if Version(update["version"]) <= Version(entry["floor"]) or line.strip() != update["requirement"]:
+            raise Blocked("Plan does not match the base manifest: " + path)
+        changed[path] = changed.get(path, read(path)).replace(entry["line"], line, 1)
+    changed.update(project(edits["edits"], sources(plan)))
+    for path, text in changed.items():
+        write(path, text)
+    git("add", "-u")
+    if set(git("diff", "--cached", "--name-only", "-z").split("\0")) - {""} != set(changed):
+        raise Blocked("Candidate changed files outside the plan")
+    return git("write-tree").strip()
+
+
+def verify_results(directory, base, tree):
+    """Every supported runtime must have passed on exactly this tree."""
+    records = {record["label"]: record for record in map(load, Path(directory).glob("*/results.json"))}
+    expected = {"{python}-{os}".format(**row) for row in CONFIG["matrix"]}
+    if set(records) != expected:
+        raise Blocked("Missing validation evidence: {}".format(sorted(expected ^ set(records))))
+    for label, record in records.items():
+        if (record["ok"] is not True or record["base"] != base or record["tree"] != tree
+                or not record["results"]):
+            raise Blocked("Validation did not pass on this candidate: " + label)
+    return records
+
+
+def plain(text):
+    """Keep agent text from mentioning people or linking unrelated issues."""
+    return re.sub(r"[@#](?=\w)", "", text)
+
+
+def describe(plan, edits, records, url):
+    lines = ["Automated MSAL dependency update. **Human review required; this PR is never auto-merged.**", "",
+             "| Manifest | Package | Old minimum | New minimum |", "| --- | --- | --- | --- |"]
+    lines += ["| `{manifest}` | {name} | {from} | {version} |".format(**u) for u in plan["updates"]]
+    lines += ["", plain(plan["reason"]), "", "### Source changes", ""]
+    lines += (["- `{}`: {}".format(c["path"], plain(c["reason"])) for c in edits["changes"]]
+              or ["None. The dependency-only change passed every sample check."])
+    lines += ["", "### Evidence", "",
+              "- [Workflow run]({}) on base `{}`, tree `{}`".format(
+                  url, plan["base"], next(iter(records.values()))["tree"]),
+              "- Passed on " + ", ".join(sorted(records)),
+              "- Each runtime tested both the new minimum and the latest version pip resolves, and found no "
+              "production advisory that the base does not already have."]
+    for name, evidence in plan["evidence"].items():
+        chosen = {u["version"] for u in plan["updates"] if u["name"] == name}
+        lines += ["- {} {}: [release]({}), commit `{}`".format(name, r["version"], r["url"], r["commit"])
+                  for r in evidence["eligible"] if r["version"] in chosen]
+        if evidence["withheld"]:
+            lines += ["", "### Newer {} releases not used as the minimum".format(name), ""]
+            lines += ["- {version}: {reason}".format(**item) for item in evidence["withheld"]]
+    if plan["rejected"]:
+        lines += ["", "An earlier stable release was chosen because the newest one added advisories: "
+                  + ", ".join(plan["rejected"])]
+    return "\n".join(lines) + "\n"
+
+
+def output(**values):
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
+        file.writelines("{}={}\n".format(key, value) for key, value in values.items())
+
+
+def summarize(text):
+    print(text, flush=True)
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as file:
+        file.write(text + "\n\n")
+
+
+def publish_check(plan_file, edits_file, results):
+    """Recheck everything against live state, then commit the candidate locally."""
+    plan, edits = load(plan_file), load(edits_file)
+    repository, base = os.environ["GITHUB_REPOSITORY"], plan["base"]
+    tree = apply(plan, edits)
+    records = verify_results(results, base, tree)
+    branch = gh("repos/" + repository)["default_branch"]
+    if gh("repos/{}/commits/{}".format(repository, branch))["sha"] != base:
+        raise Blocked("The default branch moved; run the workflow again")
+    for update in plan["updates"]:
+        now, then = ({r["version"]: r["commit"] for r in evidence["eligible"]} for evidence in
+                     (releases(update["name"], update["from"]), plan["evidence"][update["name"]]))
+        if update["version"] not in now or now[update["version"]] != then[update["version"]]:
+            raise Blocked("Release evidence changed for " + update["name"])
+    changed = [path for path in git("diff", "--cached", "--name-only", "-z").split("\0") if path]
+    duplicate = overlap(repository, changed)
+    if duplicate:
+        summarize("Skipped publication: open PR #{} now overlaps.".format(duplicate))
+        return output(publish="false")
+    title = "Update " + ", ".join(sorted({"{name} to {version}".format(**u) for u in plan["updates"]}))
+    git("-c", "user.name=MSAL sample maintenance",
+        "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+        "commit", "-qm", title, "-m",
+        "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>")
+    if git("rev-parse", "HEAD^{tree}").strip() != tree:
+        raise Blocked("Commit does not contain the validated tree")
+    url = "{GITHUB_SERVER_URL}/{GITHUB_REPOSITORY}/actions/runs/{GITHUB_RUN_ID}".format(**os.environ)
+    write(Path(os.environ["RUNNER_TEMP"]) / "pr-body.md", describe(plan, edits, records, url))
+    output(publish="true", title=title, branch=branch)
+
+
+def run(actions):
+    """Dispatch argv to one of the module's commands and report blocks clearly."""
+    try:
+        actions[sys.argv[1]](*sys.argv[2:])
+    except Blocked as error:
+        print("::error::BLOCKED: " + str(error).replace("\n", " "))
+        sys.exit(1)
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
-        sys.exit("BLOCKED: " + str(error))
+    run({"apply": lambda plan, edits: print(apply(load(plan), load(edits))),
+         "publish-check": publish_check})
