@@ -19,7 +19,8 @@ GRAPH = "https://graph.microsoft.com/v1.0/users"
 
 
 @pytest.mark.parametrize("sample,variant", [
-    ("1-Call-MsGraph-WithSecret", "secret"), ("2-Call-MsGraph-WithCertificate", "certificate")])
+    ("1-Call-MsGraph-WithSecret", "secret"), ("3-Repair-Rehearsal", "secret"),
+    ("2-Call-MsGraph-WithCertificate", "certificate")])
 @pytest.mark.parametrize("outcome", ["success", "token_error", "graph_error"])
 def test_daemon(sample, variant, outcome, monkeypatch, tmp_path, capsys):
     script = ROOT / sample / "confidential_client_{}_sample.py".format(variant)
@@ -81,5 +82,8 @@ def test_daemon(sample, variant, outcome, monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(requests.Session, "send", send)
     runpy.run_path(str(script), run_name="__main__")
     expected = {"success": "offline-user", "token_error": "invalid_client", "graph_error": "Forbidden"}
-    assert expected[outcome] in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert expected[outcome] in printed
+    if sample == "3-Repair-Rehearsal" and outcome != "token_error":
+        assert "Access tokens in cache: 1" in printed
     assert calls == (["token"] if outcome == "token_error" else ["token", "graph"])
